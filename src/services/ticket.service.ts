@@ -6,6 +6,35 @@ import { env } from '../config/env';
 import { Ticket, TicketCategory, TicketActivity, TicketStatus } from '../types';
 import { poolPromise } from '../config/database';
 
+// SQL Server GETDATE() corre en zona horaria UTC-6 (sin DST).
+// El driver mssql/tedious (useUTC: true) interpreta esos DATETIME ingenuos como UTC.
+// Sumamos +6 horas para obtener el instante UTC real y permitir formateo consistente
+// en zona horaria de Colombia (America/Bogota, UTC-5).
+const SQL_SERVER_UTC_OFFSET_MS = 6 * 60 * 60 * 1000;
+
+const normalizeSqlServerDate = (value: Date | string | null | undefined): string | null => {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (isNaN(date.getTime())) return null;
+  return new Date(date.getTime() + SQL_SERVER_UTC_OFFSET_MS).toISOString();
+};
+
+const normalizeTicketDates = (ticket: any): Ticket => ({
+  ...ticket,
+  created_at: normalizeSqlServerDate(ticket.created_at) || ticket.created_at,
+  updated_at: ticket.updated_at ? (normalizeSqlServerDate(ticket.updated_at) || ticket.updated_at) : ticket.updated_at,
+});
+
+const normalizeActivityDates = (activity: any): TicketActivity => ({
+  ...activity,
+  created_at: normalizeSqlServerDate(activity.created_at) || activity.created_at,
+});
+
+const normalizeAttachmentDates = (attachment: any): any => ({
+  ...attachment,
+  created_at: normalizeSqlServerDate(attachment.created_at) || attachment.created_at,
+});
+
 export const ticketService = {
   getAllCategories: async (): Promise<TicketCategory[]> => {
     const pool = await poolPromise;
@@ -40,9 +69,33 @@ export const ticketService = {
   getTickets: async (status?: string, uid?: string, idUser?: number | string): Promise<Ticket[]> => {
     const pool = await poolPromise;
     let query = `
-      SELECT t.*, c.name as categoryName 
-      FROM tbl_S_qualitor_tickets_records t
-      LEFT JOIN tbl_S_qualitor_tickets_categories c ON c.id = t.idCategory
+      SELECT
+        t.*,
+        c.name as categoryName,
+        rep_u.fullname as userName,
+        rep_u.personalId as userDocument,
+        COALESCE(rep_dt_old.description, rep_dt_id.description) as userDocumentType
+      FROM tbl_S_qualitor_tickets_records t WITH (NOLOCK)
+      LEFT JOIN tbl_S_qualitor_tickets_categories c WITH (NOLOCK) ON c.id = t.idCategory
+      LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_user rep_u_id WITH (NOLOCK) ON rep_u_id.id = t.idUser
+      LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_user rep_u_old WITH (NOLOCK) ON rep_u_old.id_old = t.idUser
+      CROSS APPLY (
+        SELECT
+          CASE
+            WHEN t.id <= 2412 AND t.idUser NOT IN (22289, 23447) THEN COALESCE(rep_u_old.personalId, rep_u_id.personalId)
+            ELSE COALESCE(rep_u_id.personalId, rep_u_old.personalId)
+          END AS personalId,
+          CASE
+            WHEN t.id <= 2412 AND t.idUser NOT IN (22289, 23447) THEN COALESCE(rep_u_old.fullname, rep_u_id.fullname)
+            ELSE COALESCE(rep_u_id.fullname, rep_u_old.fullname)
+          END AS fullname,
+          CASE
+            WHEN t.id <= 2412 AND t.idUser NOT IN (22289, 23447) THEN COALESCE(rep_u_old.documentTypeId, rep_u_id.documentTypeId)
+            ELSE COALESCE(rep_u_id.documentTypeId, rep_u_old.documentTypeId)
+          END AS documentTypeId
+      ) rep_u
+      LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_documentType rep_dt_old WITH (NOLOCK) ON rep_dt_old.id_old = rep_u.documentTypeId
+      LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_documentType rep_dt_id WITH (NOLOCK) ON rep_dt_id.id = rep_u.documentTypeId AND rep_dt_old.id IS NULL
       WHERE 1=1
     `;
     const request = pool.request();
@@ -69,16 +122,25 @@ export const ticketService = {
 
     query += ' ORDER BY t.created_at DESC';
     const result = await request.query(query);
-    const tickets = result.recordset as Ticket[];
+
+    // Deduplicar por id en caso de múltiples coincidencias en tablas legacy de usuario
+    const seenIds = new Set<number>();
+    const tickets: Ticket[] = [];
+    for (const row of result.recordset) {
+      if (!seenIds.has(row.id)) {
+        seenIds.add(row.id);
+        tickets.push(normalizeTicketDates(row));
+      }
+    }
 
     if (tickets.length === 0) return [];
 
     // Fetch attachments for all retrieved tickets
     const ticketIds = tickets.map(t => t.id);
     const attachmentsResult = await pool.request()
-      .query(`SELECT * FROM tbl_S_qualitor_tickets_attachments WHERE idTicket IN (${ticketIds.join(',')})`);
+      .query(`SELECT * FROM tbl_S_qualitor_tickets_attachments WITH (NOLOCK) WHERE idTicket IN (${ticketIds.join(',')})`);
 
-    const attachments = attachmentsResult.recordset;
+    const attachments = attachmentsResult.recordset.map(normalizeAttachmentDates);
 
     // Map attachments to tickets
     return tickets.map(ticket => ({
@@ -98,10 +160,10 @@ export const ticketService = {
         WHERE t.id = @id
       `);
 
-    const ticket = result.recordset[0] as Ticket || null;
-    if (ticket) {
-      ticket.attachments = await ticketService.getAttachmentsByTicketId(ticket.id);
-    }
+    const rawTicket = result.recordset[0] || null;
+    if (!rawTicket) return null;
+    const ticket = normalizeTicketDates(rawTicket);
+    ticket.attachments = await ticketService.getAttachmentsByTicketId(ticket.id);
     return ticket;
   },
 
@@ -116,10 +178,10 @@ export const ticketService = {
         WHERE t.uid = @uid
       `);
 
-    const ticket = result.recordset[0] as Ticket || null;
-    if (ticket) {
-      ticket.attachments = await ticketService.getAttachmentsByTicketId(ticket.id);
-    }
+    const rawTicket = result.recordset[0] || null;
+    if (!rawTicket) return null;
+    const ticket = normalizeTicketDates(rawTicket);
+    ticket.attachments = await ticketService.getAttachmentsByTicketId(ticket.id);
     return ticket;
   },
 
@@ -195,7 +257,7 @@ export const ticketService = {
           VALUES (@idUser, @idCategory, @title, @description, @priority, 'Open', @codigo)
         `);
 
-      const ticket = result.recordset[0];
+      const ticket = normalizeTicketDates(result.recordset[0]);
       await transaction.commit();
       return ticket;
     } catch (error) {
@@ -270,26 +332,83 @@ export const ticketService = {
     return true;
   },
 
-  updateStatus: async (id: number, status: TicketStatus, author: string, authorRole: TicketActivity['authorRole'] = 'Admin'): Promise<Ticket | null> => {
+  updateTicket: async (
+    id: number,
+    updates: {
+      status?: TicketStatus;
+      idCategory?: number;
+      author: string;
+      authorRole?: TicketActivity['authorRole'];
+    }
+  ): Promise<Ticket | null> => {
     const pool = await poolPromise;
     const oldTicket = await ticketService.getTicketById(id);
     if (!oldTicket) return null;
 
-    await pool.request()
-      .input('id', mssql.Int, id)
-      .input('status', mssql.NVarChar, status)
-      .query('UPDATE tbl_S_qualitor_tickets_records SET status = @status, updated_at = GETDATE() WHERE id = @id');
+    const authorRole = updates.authorRole || 'Admin';
+    const setClauses: string[] = [];
+    const req = pool.request().input('id', mssql.Int, id);
 
-    await ticketService.addActivity({
-      idTicket: id,
-      type: 'status_change',
-      author,
-      authorRole,
-      content: `Status updated from ${oldTicket.status} to ${status}`,
-      statusBadge: status,
-    });
+    let statusChanged = false;
+    let categoryChanged = false;
+    let newCategoryName = '';
+
+    if (updates.status && updates.status !== oldTicket.status) {
+      setClauses.push('status = @status');
+      req.input('status', mssql.NVarChar, updates.status);
+      statusChanged = true;
+    }
+
+    if (updates.idCategory !== undefined && Number(updates.idCategory) !== Number(oldTicket.idCategory)) {
+      const catCheck = await pool.request()
+        .input('idCategory', mssql.Int, updates.idCategory)
+        .query('SELECT id, name FROM tbl_S_qualitor_tickets_categories WHERE id = @idCategory AND is_active = 1');
+
+      if (catCheck.recordset.length === 0) {
+        const err: any = new Error('La tipificación seleccionada no es válida');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      newCategoryName = catCheck.recordset[0].name;
+      setClauses.push('idCategory = @idCategory');
+      req.input('idCategory', mssql.Int, updates.idCategory);
+      categoryChanged = true;
+    }
+
+    if (setClauses.length > 0) {
+      setClauses.push('updated_at = GETDATE()');
+      await req.query(`UPDATE tbl_S_qualitor_tickets_records SET ${setClauses.join(', ')} WHERE id = @id`);
+    }
+
+    if (statusChanged && updates.status) {
+      await ticketService.addActivity({
+        idTicket: id,
+        type: 'status_change',
+        author: updates.author,
+        authorRole,
+        content: `Status updated from ${oldTicket.status} to ${updates.status}`,
+        statusBadge: updates.status,
+      });
+    }
+
+    if (categoryChanged) {
+      const oldCategoryName = oldTicket.categoryName || String(oldTicket.idCategory);
+      await ticketService.addActivity({
+        idTicket: id,
+        type: 'category_change',
+        author: updates.author,
+        authorRole,
+        content: `Tipificación actualizada de "${oldCategoryName}" a "${newCategoryName}"`,
+        statusBadge: newCategoryName,
+      });
+    }
 
     return ticketService.getTicketById(id);
+  },
+
+  updateStatus: async (id: number, status: TicketStatus, author: string, authorRole: TicketActivity['authorRole'] = 'Admin'): Promise<Ticket | null> => {
+    return ticketService.updateTicket(id, { status, author, authorRole });
   },
 
   addActivity: async (data: Omit<TicketActivity, 'id' | 'created_at'>): Promise<TicketActivity> => {
@@ -307,7 +426,7 @@ export const ticketService = {
         VALUES (@idTicket, @type, @author, @authorRole, @content, @statusBadge)
       `);
 
-    return result.recordset[0];
+    return normalizeActivityDates(result.recordset[0]);
   },
 
   getActivitiesByTicketId: async (ticketId: number): Promise<TicketActivity[]> => {
@@ -315,7 +434,7 @@ export const ticketService = {
     const result = await pool.request()
       .input('ticketId', mssql.Int, ticketId)
       .query('SELECT * FROM tbl_S_qualitor_tickets_activities WHERE idTicket = @ticketId ORDER BY created_at DESC');
-    return result.recordset;
+    return result.recordset.map(normalizeActivityDates);
   },
 
   getAttachmentsByTicketId: async (ticketId: number): Promise<any[]> => {
@@ -323,7 +442,7 @@ export const ticketService = {
     const result = await pool.request()
       .input('ticketId', mssql.Int, ticketId)
       .query('SELECT * FROM tbl_S_qualitor_tickets_attachments WHERE idTicket = @ticketId');
-    return result.recordset;
+    return result.recordset.map(normalizeAttachmentDates);
   },
 
   getCodeInfo: async (code: string): Promise<any | null> => {
