@@ -14,13 +14,16 @@ export const createTicketSchema = z.object({
 });
 
 export const updateTicketStatusSchema = z.object({
-  status: ticketStatusEnum,
+  status: ticketStatusEnum.optional(),
+  idCategory: z.coerce.number().positive().optional(),
   author: z.string().min(1),
   authorRole: z.enum(['User', 'Admin', 'System']).default('Admin'),
+}).refine((data) => data.status !== undefined || data.idCategory !== undefined, {
+  message: 'Debe especificar al menos status o idCategory',
 });
 
 export const createActivitySchema = z.object({
-  type: z.enum(['message', 'status_change', 'creation']).default('message'),
+  type: z.enum(['message', 'status_change', 'category_change', 'creation']).default('message'),
   author: z.string().min(1, 'El autor es requerido').max(150),
   authorRole: z.enum(['User', 'Admin', 'System']).default('User'),
   content: z.string().min(1, 'El contenido es requerido'),

@@ -219,7 +219,7 @@ router.get('/:id', async (req: Request, res: Response): Promise<void> => {
 
 /**
  * PATCH /api/tickets/:id
- * Actualizar el estatus de un ticket
+ * Actualizar el estatus y/o la tipificación (categoría) de un ticket
  */
 router.patch('/:id', async (req: Request, res: Response): Promise<void> => {
   const id = parseInt(paramAsString(req.params.id), 10);
@@ -231,21 +231,23 @@ router.patch('/:id', async (req: Request, res: Response): Promise<void> => {
   }
 
   try {
-    const updated = await ticketService.updateStatus(
-      id,
-      result.data.status,
-      result.data.author,
-      result.data.authorRole
-    );
+    const updated = await ticketService.updateTicket(id, {
+      status: result.data.status,
+      idCategory: result.data.idCategory,
+      author: result.data.author,
+      authorRole: result.data.authorRole,
+    });
 
     if (!updated) {
       res.status(404).json({ error: 'Ticket no encontrado' });
       return;
     }
 
-    res.json(updated);
-  } catch (error) {
-    res.status(500).json({ error: 'Error al actualizar estatus' });
+    const activities = await ticketService.getActivitiesByTicketId(updated.id);
+    res.json({ ...updated, activities });
+  } catch (error: any) {
+    const statusCode = error?.statusCode || 500;
+    res.status(statusCode).json({ error: error?.message || 'Error al actualizar el ticket' });
   }
 });
 

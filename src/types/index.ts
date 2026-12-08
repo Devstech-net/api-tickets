@@ -19,6 +19,9 @@ export interface Ticket {
   priority: TicketPriority;
   status: TicketStatus;
   codigo?: string | null;
+  userName?: string | null;
+  userDocument?: string | null;
+  userDocumentType?: string | null;
   created_at: string;
   updated_at?: string;
   attachments?: TicketAttachment[];
@@ -37,7 +40,7 @@ export interface TicketAttachment {
 export interface TicketActivity {
   id: number;
   idTicket: number;
-  type: 'message' | 'status_change' | 'creation';
+  type: 'message' | 'status_change' | 'category_change' | 'creation';
   author: string;
   authorRole: 'User' | 'Admin' | 'System';
   content: string;
