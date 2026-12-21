@@ -43,6 +43,7 @@ app.listen(env.PORT, () => {
   console.log(`📋 Endpoints disponibles:`);
   console.log(`   POST   /api/auth/token`);
   console.log(`   POST   /api/tickets`);
+  console.log(`   POST   /api/tickets/bulk-close`);
   console.log(`   POST   /api/tickets/:id/attachments`);
   console.log(`   GET    /api/tickets`);
   console.log(`   GET    /api/tickets/export`);

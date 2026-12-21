@@ -411,6 +411,145 @@ export const ticketService = {
     return ticketService.updateTicket(id, { status, author, authorRole });
   },
 
+  bulkCloseTickets: async (data: {
+    ticketIds: number[];
+    observations: string;
+    author: string;
+    authorRole?: TicketActivity['authorRole'];
+  }): Promise<{
+    closedCount: number;
+    closedIds: number[];
+    alreadyClosedIds: number[];
+    notFoundIds: number[];
+    closedBy: string;
+    closedAt: string;
+    observations: string;
+  }> => {
+    const pool = await poolPromise;
+    const uniqueIds = Array.from(new Set(data.ticketIds.map(Number).filter((n) => !isNaN(n) && n > 0)));
+    const authorRole = data.authorRole || 'Admin';
+    const observations = data.observations.trim();
+
+    if (uniqueIds.length === 0) {
+      const err: any = new Error('Debes seleccionar al menos un ticket válido');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const transaction = new mssql.Transaction(pool);
+
+    try {
+      await transaction.begin();
+
+      // Obtener hora exacta de SQL Server para que todos los tickets del lote tengan la misma fecha/hora
+      const nowRes = await new mssql.Request(transaction).query('SELECT GETDATE() AS closedAt');
+      const rawClosedAt: Date = nowRes.recordset[0].closedAt;
+
+      // Consultar estado actual de los tickets en bloques de 100
+      const existingMap = new Map<number, string>();
+      const CHUNK_SIZE = 100;
+      for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+        const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+        const selReq = new mssql.Request(transaction);
+        const paramNames = chunk.map((id, idx) => {
+          const pName = `selId_${idx}`;
+          selReq.input(pName, mssql.Int, id);
+          return `@${pName}`;
+        });
+        const selRes = await selReq.query(`
+          SELECT id, status
+          FROM tbl_S_qualitor_tickets_records
+          WHERE id IN (${paramNames.join(', ')})
+        `);
+        for (const row of selRes.recordset) {
+          existingMap.set(Number(row.id), row.status);
+        }
+      }
+
+      const toClose: { id: number; oldStatus: string }[] = [];
+      const alreadyClosedIds: number[] = [];
+      const notFoundIds: number[] = [];
+
+      for (const id of uniqueIds) {
+        const currentStatus = existingMap.get(id);
+        if (!currentStatus) {
+          notFoundIds.push(id);
+        } else if (currentStatus === 'Closed') {
+          alreadyClosedIds.push(id);
+        } else {
+          toClose.push({ id, oldStatus: currentStatus });
+        }
+      }
+
+      if (toClose.length > 0) {
+        // 1. Actualizar estado a Closed y updated_at en bloques de 100
+        for (let i = 0; i < toClose.length; i += CHUNK_SIZE) {
+          const chunk = toClose.slice(i, i + CHUNK_SIZE);
+          const updReq = new mssql.Request(transaction);
+          updReq.input('closedAt', mssql.DateTime, rawClosedAt);
+          const paramNames = chunk.map((item, idx) => {
+            const pName = `updId_${idx}`;
+            updReq.input(pName, mssql.Int, item.id);
+            return `@${pName}`;
+          });
+          await updReq.query(`
+            UPDATE tbl_S_qualitor_tickets_records
+            SET status = 'Closed', updated_at = @closedAt
+            WHERE id IN (${paramNames.join(', ')})
+          `);
+        }
+
+        // 2. Registrar actividades de cambio de estado + observaciones con quien cerró y hora exacta
+        const ACT_CHUNK_SIZE = 50;
+        const observationContent = `[Cierre masivo] ${observations}`;
+
+        for (let i = 0; i < toClose.length; i += ACT_CHUNK_SIZE) {
+          const chunk = toClose.slice(i, i + ACT_CHUNK_SIZE);
+          const actReq = new mssql.Request(transaction);
+          actReq.input('author', mssql.NVarChar(150), data.author);
+          actReq.input('authorRole', mssql.NVarChar(50), authorRole);
+          actReq.input('obsContent', mssql.NVarChar(mssql.MAX), observationContent);
+          actReq.input('closedAt', mssql.DateTime, rawClosedAt);
+
+          const valuesClauses: string[] = [];
+          chunk.forEach((item, idx) => {
+            const idParam = `actTicketId_${idx}`;
+            const statusContentParam = `actStatusContent_${idx}`;
+            actReq.input(idParam, mssql.Int, item.id);
+            actReq.input(statusContentParam, mssql.NVarChar(mssql.MAX), `Status updated from ${item.oldStatus} to Closed`);
+
+            valuesClauses.push(
+              `(@${idParam}, 'status_change', @author, @authorRole, @${statusContentParam}, 'Closed', @closedAt)`,
+              `(@${idParam}, 'message', @author, @authorRole, @obsContent, 'Closed', @closedAt)`
+            );
+          });
+
+          await actReq.query(`
+            INSERT INTO tbl_S_qualitor_tickets_activities (idTicket, type, author, authorRole, content, statusBadge, created_at)
+            VALUES ${valuesClauses.join(', ')}
+          `);
+        }
+      }
+
+      await transaction.commit();
+
+      const normalizedClosedAt = normalizeSqlServerDate(rawClosedAt) || new Date().toISOString();
+
+      return {
+        closedCount: toClose.length,
+        closedIds: toClose.map((t) => t.id),
+        alreadyClosedIds,
+        notFoundIds,
+        closedBy: data.author,
+        closedAt: normalizedClosedAt,
+        observations,
+      };
+    } catch (error) {
+      await transaction.rollback();
+      throw error;
+    }
+  },
+
   addActivity: async (data: Omit<TicketActivity, 'id' | 'created_at'>): Promise<TicketActivity> => {
     const pool = await poolPromise;
     const result = await pool.request()

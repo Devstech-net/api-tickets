@@ -4,6 +4,7 @@ import { ticketService } from '../services/ticket.service';
 import {
   createTicketSchema,
   updateTicketStatusSchema,
+  bulkCloseTicketsSchema,
   createActivitySchema,
   queryTicketsSchema,
   exportTicketsQuerySchema,
@@ -46,6 +47,33 @@ router.get('/categories', async (_req: Request, res: Response): Promise<void> =>
     res.json(categories);
   } catch (error) {
     res.status(500).json({ error: 'Error al obtener categorías' });
+  }
+});
+
+/**
+ * POST /api/tickets/bulk-close
+ * Cerrar múltiples tickets masivamente con observaciones, autor y hora
+ */
+router.post('/bulk-close', async (req: Request, res: Response): Promise<void> => {
+  const result = bulkCloseTicketsSchema.safeParse(req.body);
+
+  if (!result.success) {
+    res.status(400).json({ error: 'Datos inválidos para cierre masivo', details: result.error.format() });
+    return;
+  }
+
+  try {
+    const summary = await ticketService.bulkCloseTickets({
+      ticketIds: result.data.ticketIds,
+      observations: result.data.observations,
+      author: result.data.author,
+      authorRole: result.data.authorRole,
+    });
+    res.json(summary);
+  } catch (error: any) {
+    console.error('Error in bulk close tickets:', error);
+    const statusCode = error?.statusCode || 500;
+    res.status(statusCode).json({ error: error?.message || 'Error al realizar el cierre masivo' });
   }
 });
 

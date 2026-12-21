@@ -22,6 +22,20 @@ export const updateTicketStatusSchema = z.object({
   message: 'Debe especificar al menos status o idCategory',
 });
 
+export const bulkCloseTicketsSchema = z.object({
+  ticketIds: z
+    .array(z.coerce.number().int().positive())
+    .min(1, 'Debes seleccionar al menos un ticket')
+    .max(500, 'Máximo 500 tickets por cierre masivo'),
+  observations: z
+    .string()
+    .trim()
+    .min(5, 'Las observaciones deben tener al menos 5 caracteres')
+    .max(2000, 'Las observaciones no pueden exceder los 2000 caracteres'),
+  author: z.string().trim().min(1, 'El usuario que realiza el cierre es requerido').max(150),
+  authorRole: z.enum(['User', 'Admin', 'System']).default('Admin'),
+});
+
 export const createActivitySchema = z.object({
   type: z.enum(['message', 'status_change', 'category_change', 'creation']).default('message'),
   author: z.string().min(1, 'El autor es requerido').max(150),
@@ -53,6 +67,7 @@ export const exportTicketsQuerySchema = z.object({
 
 export type CreateTicketInput = z.infer<typeof createTicketSchema>;
 export type UpdateTicketStatusInput = z.infer<typeof updateTicketStatusSchema>;
+export type BulkCloseTicketsInput = z.infer<typeof bulkCloseTicketsSchema>;
 export type CreateActivityInput = z.infer<typeof createActivitySchema>;
 export type QueryTicketsInput = z.infer<typeof queryTicketsSchema>;
 export type ExportTicketsQueryInput = z.infer<typeof exportTicketsQuerySchema>;
