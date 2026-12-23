@@ -20,10 +20,12 @@ const router: Router = Router();
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB limit
+    fileSize: 10 * 1024 * 1024, // 10MB limit
   },
   fileFilter: (_req, file, cb) => {
-    if (file.mimetype.startsWith('image/')) {
+    const isImageMime = file.mimetype.startsWith('image/');
+    const isImageExt = /\.(jpg|jpeg|png|gif|webp|heic|heif)$/i.test(file.originalname || '');
+    if (isImageMime || isImageExt) {
       cb(null, true);
     } else {
       cb(new Error('Solo se permiten archivos de imagen'));
@@ -103,9 +105,26 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
  * POST /api/tickets/:id/attachments
  * Registrar evidencia para un ticket existente
  */
-router.post('/:id/attachments', upload.single('file'), async (req: Request, res: Response): Promise<void> => {
+router.post('/:id/attachments', (req: Request, res: Response, next) => {
+  upload.single('file')(req, res, (err: any) => {
+    if (err) {
+      if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+        res.status(400).json({ error: 'La imagen excede el tamaño máximo permitido (10 MB)' });
+        return;
+      }
+      res.status(400).json({ error: err.message || 'Archivo de imagen inválido' });
+      return;
+    }
+    next();
+  });
+}, async (req: Request, res: Response): Promise<void> => {
   const id = parseInt(paramAsString(req.params.id), 10);
   const file = req.file;
+
+  if (isNaN(id) || id <= 0) {
+    res.status(400).json({ error: 'ID de ticket inválido' });
+    return;
+  }
 
   if (!file) {
     res.status(400).json({ error: 'El archivo de imagen es requerido' });
@@ -163,6 +182,26 @@ router.get('/code/:code', async (req: Request, res: Response): Promise<void> => 
   } catch (error: any) {
     console.error('Error fetching code info:', error);
     res.status(500).json({ error: 'Error al obtener la información del código', message: error.message });
+  }
+});
+
+/**
+ * GET /api/tickets/users/search?q=...
+ * Buscar usuarios clientes (islero/admin EDS) por documento, nombre o correo para asignar tickets desde backoffice
+ */
+router.get('/users/search', async (req: Request, res: Response): Promise<void> => {
+  const q = req.query.q ? String(req.query.q).trim() : '';
+  if (q.length < 2) {
+    res.json([]);
+    return;
+  }
+
+  try {
+    const users = await ticketService.searchClientUsers(q);
+    res.json(users);
+  } catch (error: any) {
+    console.error('Error searching client users:', error);
+    res.status(500).json({ error: 'Error al buscar usuarios', message: error.message });
   }
 });
 

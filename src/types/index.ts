@@ -22,6 +22,8 @@ export interface Ticket {
   userName?: string | null;
   userDocument?: string | null;
   userDocumentType?: string | null;
+  createdByUserId?: number | null;
+  createdByName?: string | null;
   created_at: string;
   updated_at?: string;
   attachments?: TicketAttachment[];
@@ -75,6 +77,7 @@ export interface TicketExportRow {
   nombre_eds_registro: string | null;
   direccion_eds_registro: string | null;
   ruta_evidencia: string | null;
+  creado_por_admin?: string | null;
 }
 
 export interface TicketStore {

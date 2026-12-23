@@ -48,6 +48,7 @@ app.listen(env.PORT, () => {
   console.log(`   GET    /api/tickets`);
   console.log(`   GET    /api/tickets/export`);
   console.log(`   GET    /api/tickets/code/:code`);
+  console.log(`   GET    /api/tickets/users/search`);
   console.log(`   GET    /api/tickets/user/:id`);
   console.log(`   GET    /api/tickets/:id`);
   console.log(`   PATCH  /api/tickets/:id`);
