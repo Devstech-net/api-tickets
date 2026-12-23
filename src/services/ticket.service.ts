@@ -45,7 +45,7 @@ export const ticketService = {
   resolveEquivalentUserIds: async (userInput: number | string): Promise<number[]> => {
     const pool = await poolPromise;
     const num = Number(userInput);
-    const isNum = !isNaN(num) && num > 0;
+    const isNum = !isNaN(num) && Number.isInteger(num) && num > 0 && num <= 2147483647;
     const str = String(userInput).trim();
 
     const req = pool.request();
@@ -234,6 +234,55 @@ export const ticketService = {
       }
     }
 
+    // Si viene createdByUserId (creación desde el Backoffice en nombre de un cliente),
+    // validar que el creador tenga el rol 4 (Admin SAC Creador) activo en la BD
+    let resolvedCreatedByUserId: number | null = null;
+    let resolvedCreatedByName: string | null = null;
+
+    if (data.createdByUserId !== undefined && data.createdByUserId !== null) {
+      const creatorIdNum = Number(data.createdByUserId);
+      if (isNaN(creatorIdNum) || creatorIdNum <= 0) {
+        const err: any = new Error('El identificador del administrador creador no es válido.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const creatorRes = await pool.request()
+        .input('creatorId', mssql.Int, creatorIdNum)
+        .query(`
+          SELECT TOP 1 id, id_old, fullname, personalId, role, activate
+          FROM FidelissaCRM.dbo.tbl_S_qualitor_user WITH (NOLOCK)
+          WHERE (id = @creatorId OR id_old = @creatorId) AND role = 4 AND activate = 1
+          ORDER BY CASE WHEN id = @creatorId THEN 1 ELSE 2 END
+        `);
+
+      const creator = creatorRes.recordset[0];
+      if (!creator) {
+        const err: any = new Error('No tienes el perfil autorizado (Admin SAC Creador) para crear tickets asignados a otro usuario.');
+        err.statusCode = 403;
+        throw err;
+      }
+
+      resolvedCreatedByUserId = Number(creator.id);
+      resolvedCreatedByName = (creator.fullname || data.createdByName || `Admin ${creator.personalId || creator.id}`)
+        .replace(/[\r\n]+/g, ' ')
+        .trim()
+        .substring(0, 150);
+
+      // Verificar que el usuario cliente asignado exista
+      const clientCheck = await pool.request()
+        .input('clientUserId', mssql.Int, data.idUser)
+        .query(`
+          SELECT TOP 1 id FROM FidelissaCRM.dbo.tbl_S_qualitor_user WITH (NOLOCK)
+          WHERE id = @clientUserId OR id_old = @clientUserId
+        `);
+      if (clientCheck.recordset.length === 0) {
+        const err: any = new Error('El usuario cliente seleccionado no existe en el sistema.');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
     const transaction = new mssql.Transaction(pool);
 
     try {
@@ -251,13 +300,29 @@ export const ticketService = {
         .input('description', mssql.NVarChar(mssql.MAX), description)
         .input('priority', mssql.NVarChar(50), priority)
         .input('codigo', mssql.NVarChar(100), codigo)
+        .input('createdByUserId', mssql.Int, resolvedCreatedByUserId)
+        .input('createdByName', mssql.NVarChar(150), resolvedCreatedByName)
         .query(`
-          INSERT INTO tbl_S_qualitor_tickets_records (idUser, idCategory, title, description, priority, status, codigo)
+          INSERT INTO tbl_S_qualitor_tickets_records (idUser, idCategory, title, description, priority, status, codigo, createdByUserId, createdByName)
           OUTPUT INSERTED.*
-          VALUES (@idUser, @idCategory, @title, @description, @priority, 'Open', @codigo)
+          VALUES (@idUser, @idCategory, @title, @description, @priority, 'Open', @codigo, @createdByUserId, @createdByName)
         `);
 
-      const ticket = normalizeTicketDates(result.recordset[0]);
+      const insertedTicket = result.recordset[0];
+
+      // Registrar actividad de trazabilidad indicando cuál administrador creó el ticket en nombre del cliente
+      if (resolvedCreatedByUserId && resolvedCreatedByName) {
+        await new mssql.Request(transaction)
+          .input('idTicket', mssql.Int, insertedTicket.id)
+          .input('author', mssql.NVarChar(150), resolvedCreatedByName)
+          .input('content', mssql.NVarChar(mssql.MAX), `PQR creado por administrador (${resolvedCreatedByName}) asignado al usuario cliente`)
+          .query(`
+            INSERT INTO tbl_S_qualitor_tickets_activities (idTicket, type, author, authorRole, content, statusBadge)
+            VALUES (@idTicket, 'creation', @author, 'Admin', @content, 'Open')
+          `);
+      }
+
+      const ticket = normalizeTicketDates(insertedTicket);
       await transaction.commit();
       return ticket;
     } catch (error) {
@@ -266,9 +331,10 @@ export const ticketService = {
     }
   },
 
-  addAttachment: async (ticketId: number, file: Express.Multer.File): Promise<{ url: string, name: string }> => {
+  addAttachment: async (ticketId: number, file: Express.Multer.File): Promise<{ id?: number, url: string, name: string, type?: string, size?: string }> => {
     const sftp = new SftpClient();
-    const fileName = `${Date.now()}-${file.originalname}`;
+    const safeOriginalName = (file.originalname || 'evidencia.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const fileName = `${Date.now()}-${safeOriginalName}`;
     const remoteDir = `/uploads/tickets/${ticketId}`;
     const remotePath = `${remoteDir}/${fileName}`;
 
@@ -303,18 +369,26 @@ export const ticketService = {
       }
 
       const pool = await poolPromise;
-      await pool.request()
+      const insertRes = await pool.request()
         .input('idTicket', mssql.Int, ticketId)
         .input('name', mssql.NVarChar(255), file.originalname)
-        .input('type', mssql.NVarChar(50), file.mimetype)
+        .input('type', mssql.NVarChar(50), file.mimetype || 'image/jpeg')
         .input('url', mssql.NVarChar(mssql.MAX), fileUrl)
         .input('size', mssql.NVarChar(50), `${(file.size / 1024).toFixed(2)} KB`)
         .query(`
           INSERT INTO tbl_S_qualitor_tickets_attachments (idTicket, name, type, url, size)
+          OUTPUT INSERTED.*
           VALUES (@idTicket, @name, @type, @url, @size)
         `);
 
-      return { url: fileUrl, name: file.originalname };
+      const inserted = insertRes.recordset[0];
+      return {
+        id: inserted?.id,
+        url: fileUrl,
+        name: file.originalname,
+        type: inserted?.type || file.mimetype || 'image/jpeg',
+        size: inserted?.size || `${(file.size / 1024).toFixed(2)} KB`,
+      };
     } finally {
       await sftp.end();
     }
@@ -637,7 +711,7 @@ export const ticketService = {
     const pool = await poolPromise;
     const request = pool.request();
     const num = Number(id);
-    const isNum = !isNaN(num) && num > 0;
+    const isNum = !isNaN(num) && Number.isInteger(num) && num > 0 && num <= 2147483647;
     const str = String(id).trim();
     const parsedTicketId = ticketId && !isNaN(Number(ticketId)) && Number(ticketId) > 0 ? Number(ticketId) : 0;
 
@@ -675,7 +749,7 @@ export const ticketService = {
 
     const result = await request.query(`
       SELECT TOP 1 
-        usr.id, usr.id_old, usr.fullname, tsqdt.description as documento, 
+        usr.id, usr.id_old, usr.role, usr.fullname, tsqdt.description as documento, 
         usr.personalId as numeroDocumento, usr.personalId,
         tsqc.nombre as ciudad, tsqdep.name as departamento, 
         tsqs.name as stationName, tsqb.name as marca,
@@ -711,6 +785,49 @@ export const ticketService = {
       ORDER BY ${orderCond}
     `);
     return result.recordset[0] || null;
+  },
+
+  searchClientUsers: async (queryText: string): Promise<any[]> => {
+    const trimmed = String(queryText || '').trim();
+    if (trimmed.length < 2) return [];
+
+    const pool = await poolPromise;
+    const result = await pool.request()
+      .input('exact', mssql.NVarChar(100), trimmed)
+      .input('like', mssql.NVarChar(120), `%${trimmed}%`)
+      .query(`
+        SELECT TOP 20
+          usr.id,
+          usr.id_old,
+          usr.fullname,
+          usr.personalId,
+          usr.email,
+          usr.role,
+          tsqdt.description as documento,
+          tsqs.name as stationName,
+          tsqc.nombre as ciudad,
+          tsqdep.name as departamento
+        FROM FidelissaCRM.dbo.tbl_S_qualitor_user usr WITH (NOLOCK)
+        LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_station tsqs WITH (NOLOCK) ON tsqs.id_old = usr.stationId
+        LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_city tsqc WITH (NOLOCK) ON tsqc.id_old = tsqs.cityId
+        LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_state tsqdep WITH (NOLOCK) ON tsqdep.id_old = tsqc.stateId
+        LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_documentType tsqdt WITH (NOLOCK) ON tsqdt.id_old = usr.documentTypeId
+        WHERE usr.role IN (1, 2)
+          AND usr.activate = 1
+          AND (
+            usr.personalId LIKE @like
+            OR usr.fullname LIKE @like
+            OR usr.email LIKE @like
+          )
+        ORDER BY
+          CASE WHEN usr.personalId = @exact THEN 1 ELSE 2 END,
+          usr.fullname ASC
+      `);
+
+    return result.recordset.map((u: any) => ({
+      ...u,
+      fullname: u.fullname ? String(u.fullname).replace(/[\r\n]+/g, ' ').trim() : '',
+    }));
   },
 
   getTicketsExportData: async (filters?: {
@@ -777,16 +894,20 @@ export const ticketService = {
         COALESCE(reg_s_old.address, reg_s_id.address) as direccion_eds_registro,
         
         -- Evidencia del ticket
-        att.url as ruta_evidencia
+        att.url as ruta_evidencia,
+        
+        -- Administrador que creó el ticket en nombre del cliente (si aplica)
+        COALESCE(t.createdByName, creator_u.fullname) as creado_por_admin
         
       FROM tbl_S_qualitor_tickets_records t WITH (NOLOCK)
       LEFT JOIN tbl_S_qualitor_tickets_categories c WITH (NOLOCK) ON c.id = t.idCategory
+      LEFT JOIN FidelissaCRM.dbo.tbl_S_qualitor_user creator_u WITH (NOLOCK) ON creator_u.id = t.createdByUserId
       
-      -- Actividad admin más reciente
+      -- Actividad admin más reciente (excluyendo creación inicial para distinguir quién gestionó/cerró)
       OUTER APPLY (
         SELECT TOP 1 author 
         FROM tbl_S_qualitor_tickets_activities a WITH (NOLOCK)
-        WHERE a.idTicket = t.id AND a.authorRole IN ('Admin', 'System')
+        WHERE a.idTicket = t.id AND a.authorRole IN ('Admin', 'System') AND a.type <> 'creation'
         ORDER BY a.created_at DESC
       ) act
 

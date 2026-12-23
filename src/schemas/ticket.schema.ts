@@ -10,7 +10,9 @@ export const createTicketSchema = z.object({
   description: z.string().min(5, 'La descripción debe tener al menos 5 caracteres').max(1000),
   priority: ticketPriorityEnum.default('Medium'),
   evidence: z.union([z.string(), z.any()]).optional(), // Can be base64 string or file object
-  codigo: z.string().optional().nullable().or(z.literal(''))
+  codigo: z.string().optional().nullable().or(z.literal('')),
+  createdByUserId: z.coerce.number().positive().optional().nullable(),
+  createdByName: z.string().max(150).optional().nullable(),
 });
 
 export const updateTicketStatusSchema = z.object({
