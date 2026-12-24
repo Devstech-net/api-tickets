@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mssql from 'mssql';
 import SftpClient from 'ssh2-sftp-client';
 import 'multer';
@@ -235,7 +236,7 @@ export const ticketService = {
     }
 
     // Si viene createdByUserId (creación desde el Backoffice en nombre de un cliente),
-    // validar que el creador tenga el rol 4 (Admin SAC Creador) activo en la BD
+    // validar que el creador tenga un perfil de administrador activo (rol 3 o rol 4) en la BD
     let resolvedCreatedByUserId: number | null = null;
     let resolvedCreatedByName: string | null = null;
 
@@ -252,13 +253,13 @@ export const ticketService = {
         .query(`
           SELECT TOP 1 id, id_old, fullname, personalId, role, activate
           FROM FidelissaCRM.dbo.tbl_S_qualitor_user WITH (NOLOCK)
-          WHERE (id = @creatorId OR id_old = @creatorId) AND role = 4 AND activate = 1
+          WHERE (id = @creatorId OR id_old = @creatorId) AND role IN (3, 4) AND activate = 1
           ORDER BY CASE WHEN id = @creatorId THEN 1 ELSE 2 END
         `);
 
       const creator = creatorRes.recordset[0];
       if (!creator) {
-        const err: any = new Error('No tienes el perfil autorizado (Admin SAC Creador) para crear tickets asignados a otro usuario.');
+        const err: any = new Error('No tienes el perfil de administrador autorizado para crear tickets asignados a otro usuario.');
         err.statusCode = 403;
         throw err;
       }
@@ -617,6 +618,246 @@ export const ticketService = {
         closedBy: data.author,
         closedAt: normalizedClosedAt,
         observations,
+      };
+    } catch (error) {
+      await transaction.rollback();
+      throw error;
+    }
+  },
+
+  bulkCloseFromExcel: async (
+    items: Array<{
+      ticketId: number;
+      status: TicketStatus;
+      observations: string;
+      author: string;
+    }>
+  ): Promise<{
+    processedCount: number;
+    updatedCount: number;
+    updatedIds: number[];
+    alreadyInStatusIds: number[];
+    notFoundIds: number[];
+    createdUsers: Array<{ id: number; fullname: string }>;
+    closedAt: string;
+  }> => {
+    const pool = await poolPromise;
+
+    // Deduplicar por ticketId dentro del lote conservando el primer registro válido
+    const dedupMap = new Map<
+      number,
+      { ticketId: number; status: TicketStatus; observations: string; author: string }
+    >();
+    for (const raw of items) {
+      const id = Number(raw.ticketId);
+      if (!Number.isInteger(id) || id <= 0) continue;
+      if (!dedupMap.has(id)) {
+        dedupMap.set(id, {
+          ticketId: id,
+          status: raw.status || 'Closed',
+          observations: raw.observations.trim(),
+          author: raw.author.trim(),
+        });
+      }
+    }
+
+    const uniqueItems = Array.from(dedupMap.values());
+    if (uniqueItems.length === 0) {
+      const err: any = new Error('No hay registros válidos en el lote');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const transaction = new mssql.Transaction(pool);
+
+    try {
+      await transaction.begin();
+
+      // 1. Obtener hora exacta de SQL Server para consistencia en todo el lote
+      const nowRes = await new mssql.Request(transaction).query('SELECT GETDATE() AS closedAt');
+      const rawClosedAt: Date = nowRes.recordset[0].closedAt;
+
+      // 2. Asegurar que cada usuario autor exista en tbl_S_qualitor_user (crearlo una única vez si no existe)
+      const distinctAuthors = Array.from(new Set(uniqueItems.map((it) => it.author)));
+      const authorResolvedMap = new Map<string, string>();
+      const createdUsers: Array<{ id: number; fullname: string }> = [];
+
+      for (const authorName of distinctAuthors) {
+        const lookupRes = await new mssql.Request(transaction)
+          .input('fullname', mssql.NVarChar(150), authorName)
+          .query(`
+            SELECT TOP 1 id, fullname
+            FROM FidelissaCRM.dbo.tbl_S_qualitor_user
+            WHERE LOWER(LTRIM(RTRIM(fullname))) = LOWER(@fullname)
+          `);
+
+        if (lookupRes.recordset.length > 0) {
+          authorResolvedMap.set(authorName, String(lookupRes.recordset[0].fullname).trim());
+        } else {
+          const slug = authorName
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 28) || 'cierre_excel';
+          const hash = crypto
+            .createHash('sha256')
+            .update(authorName.toLowerCase())
+            .digest('hex')
+            .slice(0, 6);
+          const username = `excel_${slug}_${hash}`.slice(0, 50);
+          const personalId = `EXCEL_${hash.toUpperCase()}`.slice(0, 50);
+          const email = `${slug}.${hash}@cierre-masivo.local`.slice(0, 150);
+          const authKey = crypto.randomBytes(16).toString('hex');
+          const lockedPasswordHash = '$2y$10$LOCKEDEXCELBULKCLOSEUSERONLY000000000000000000000000000';
+
+          const insRes = await new mssql.Request(transaction)
+            .input('username', mssql.NVarChar(50), username)
+            .input('authKey', mssql.NVarChar(32), authKey)
+            .input('passwordHash', mssql.NVarChar(255), lockedPasswordHash)
+            .input('email', mssql.NVarChar(150), email)
+            .input('fullname', mssql.NVarChar(150), authorName)
+            .input('personalId', mssql.NVarChar(50), personalId)
+            .query(`
+              INSERT INTO FidelissaCRM.dbo.tbl_S_qualitor_user
+                (id_old, username, auth_key, password_hash, password_reset_token, email, status, role, activate, documentTypeId, phone, fullname, personalId, stationId, extranjero, created_at, updated_at)
+              OUTPUT INSERTED.id, INSERTED.fullname
+              VALUES
+                (0, @username, @authKey, @passwordHash, '', @email, 10, 3, 1, 1, 0, @fullname, @personalId, 0, 0, GETDATE(), GETDATE())
+            `);
+
+          const createdRow = insRes.recordset[0];
+          const createdFullname = String(createdRow.fullname).trim();
+          authorResolvedMap.set(authorName, createdFullname);
+          createdUsers.push({ id: Number(createdRow.id), fullname: createdFullname });
+        }
+      }
+
+      // 3. Consultar estado actual de los tickets del lote en bloques de 100
+      const existingMap = new Map<number, string>();
+      const CHUNK_SIZE = 100;
+      const allIds = uniqueItems.map((it) => it.ticketId);
+      for (let i = 0; i < allIds.length; i += CHUNK_SIZE) {
+        const chunk = allIds.slice(i, i + CHUNK_SIZE);
+        const selReq = new mssql.Request(transaction);
+        const paramNames = chunk.map((id, idx) => {
+          const pName = `exSelId_${idx}`;
+          selReq.input(pName, mssql.Int, id);
+          return `@${pName}`;
+        });
+        const selRes = await selReq.query(`
+          SELECT id, status
+          FROM tbl_S_qualitor_tickets_records
+          WHERE id IN (${paramNames.join(', ')})
+        `);
+        for (const row of selRes.recordset) {
+          existingMap.set(Number(row.id), row.status);
+        }
+      }
+
+      const toUpdate: Array<{
+        ticketId: number;
+        oldStatus: string;
+        status: TicketStatus;
+        observations: string;
+        author: string;
+      }> = [];
+      const alreadyInStatusIds: number[] = [];
+      const notFoundIds: number[] = [];
+
+      for (const item of uniqueItems) {
+        const currentStatus = existingMap.get(item.ticketId);
+        if (!currentStatus) {
+          notFoundIds.push(item.ticketId);
+        } else if (currentStatus === item.status) {
+          alreadyInStatusIds.push(item.ticketId);
+        } else {
+          toUpdate.push({
+            ticketId: item.ticketId,
+            oldStatus: currentStatus,
+            status: item.status,
+            observations: item.observations,
+            author: authorResolvedMap.get(item.author) || item.author,
+          });
+        }
+      }
+
+      if (toUpdate.length > 0) {
+        // 4. Actualizar estatus agrupando por estatus destino en bloques de 100
+        const byStatus = new Map<TicketStatus, number[]>();
+        for (const row of toUpdate) {
+          const list = byStatus.get(row.status) || [];
+          list.push(row.ticketId);
+          byStatus.set(row.status, list);
+        }
+
+        for (const [targetStatus, idsForStatus] of byStatus.entries()) {
+          for (let i = 0; i < idsForStatus.length; i += CHUNK_SIZE) {
+            const chunk = idsForStatus.slice(i, i + CHUNK_SIZE);
+            const updReq = new mssql.Request(transaction);
+            updReq.input('targetStatus', mssql.NVarChar(50), targetStatus);
+            updReq.input('closedAt', mssql.DateTime, rawClosedAt);
+            const paramNames = chunk.map((id, idx) => {
+              const pName = `exUpdId_${idx}`;
+              updReq.input(pName, mssql.Int, id);
+              return `@${pName}`;
+            });
+            await updReq.query(`
+              UPDATE tbl_S_qualitor_tickets_records
+              SET status = @targetStatus, updated_at = @closedAt
+              WHERE id IN (${paramNames.join(', ')})
+            `);
+          }
+        }
+
+        // 5. Insertar trazabilidad (status_change + observación) en bloques de 40 tickets
+        const ACT_CHUNK_SIZE = 40;
+        for (let i = 0; i < toUpdate.length; i += ACT_CHUNK_SIZE) {
+          const chunk = toUpdate.slice(i, i + ACT_CHUNK_SIZE);
+          const actReq = new mssql.Request(transaction);
+          actReq.input('authorRole', mssql.NVarChar(50), 'Admin');
+          actReq.input('closedAt', mssql.DateTime, rawClosedAt);
+
+          const valuesClauses: string[] = [];
+          chunk.forEach((item, idx) => {
+            const idP = `exActId_${idx}`;
+            const authorP = `exActAuth_${idx}`;
+            const statusContentP = `exActStat_${idx}`;
+            const obsP = `exActObs_${idx}`;
+            const badgeP = `exActBadge_${idx}`;
+
+            actReq.input(idP, mssql.Int, item.ticketId);
+            actReq.input(authorP, mssql.NVarChar(150), item.author);
+            actReq.input(statusContentP, mssql.NVarChar(mssql.MAX), `Status updated from ${item.oldStatus} to ${item.status}`);
+            actReq.input(obsP, mssql.NVarChar(mssql.MAX), item.observations);
+            actReq.input(badgeP, mssql.NVarChar(50), item.status);
+
+            valuesClauses.push(
+              `(@${idP}, 'status_change', @${authorP}, @authorRole, @${statusContentP}, @${badgeP}, @closedAt)`,
+              `(@${idP}, 'message', @${authorP}, @authorRole, @${obsP}, @${badgeP}, @closedAt)`
+            );
+          });
+
+          await actReq.query(`
+            INSERT INTO tbl_S_qualitor_tickets_activities (idTicket, type, author, authorRole, content, statusBadge, created_at)
+            VALUES ${valuesClauses.join(', ')}
+          `);
+        }
+      }
+
+      await transaction.commit();
+
+      const normalizedClosedAt = normalizeSqlServerDate(rawClosedAt) || new Date().toISOString();
+
+      return {
+        processedCount: uniqueItems.length,
+        updatedCount: toUpdate.length,
+        updatedIds: toUpdate.map((t) => t.ticketId),
+        alreadyInStatusIds,
+        notFoundIds,
+        createdUsers,
+        closedAt: normalizedClosedAt,
       };
     } catch (error) {
       await transaction.rollback();

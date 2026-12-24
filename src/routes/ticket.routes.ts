@@ -5,6 +5,7 @@ import {
   createTicketSchema,
   updateTicketStatusSchema,
   bulkCloseTicketsSchema,
+  bulkCloseExcelSchema,
   createActivitySchema,
   queryTicketsSchema,
   exportTicketsQuerySchema,
@@ -76,6 +77,29 @@ router.post('/bulk-close', async (req: Request, res: Response): Promise<void> =>
     console.error('Error in bulk close tickets:', error);
     const statusCode = error?.statusCode || 500;
     res.status(statusCode).json({ error: error?.message || 'Error al realizar el cierre masivo' });
+  }
+});
+
+/**
+ * POST /api/tickets/bulk-close-excel
+ * Cerrar múltiples tickets desde Excel con observación, estatus y autor por fila.
+ * Crea automáticamente el usuario autor si no existe en la plataforma.
+ */
+router.post('/bulk-close-excel', async (req: Request, res: Response): Promise<void> => {
+  const result = bulkCloseExcelSchema.safeParse(req.body);
+
+  if (!result.success) {
+    res.status(400).json({ error: 'Datos inválidos en el lote de Excel', details: result.error.format() });
+    return;
+  }
+
+  try {
+    const summary = await ticketService.bulkCloseFromExcel(result.data.items);
+    res.json(summary);
+  } catch (error: any) {
+    console.error('Error in bulk close from Excel:', error);
+    const statusCode = error?.statusCode || 500;
+    res.status(statusCode).json({ error: error?.message || 'Error al procesar el lote de cierre masivo por Excel' });
   }
 });
 

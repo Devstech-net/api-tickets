@@ -38,6 +38,28 @@ export const bulkCloseTicketsSchema = z.object({
   authorRole: z.enum(['User', 'Admin', 'System']).default('Admin'),
 });
 
+export const bulkCloseExcelItemSchema = z.object({
+  ticketId: z.coerce.number().int().positive(),
+  status: ticketStatusEnum.default('Closed'),
+  observations: z
+    .string()
+    .trim()
+    .min(1, 'La observación es requerida')
+    .max(2000, 'La observación no puede exceder los 2000 caracteres'),
+  author: z
+    .string()
+    .trim()
+    .min(1, 'El usuario que cierra es requerido')
+    .max(150, 'El nombre del usuario no puede exceder 150 caracteres'),
+});
+
+export const bulkCloseExcelSchema = z.object({
+  items: z
+    .array(bulkCloseExcelItemSchema)
+    .min(1, 'Debes enviar al menos un registro')
+    .max(200, 'Máximo 200 registros por lote'),
+});
+
 export const createActivitySchema = z.object({
   type: z.enum(['message', 'status_change', 'category_change', 'creation']).default('message'),
   author: z.string().min(1, 'El autor es requerido').max(150),
@@ -70,6 +92,8 @@ export const exportTicketsQuerySchema = z.object({
 export type CreateTicketInput = z.infer<typeof createTicketSchema>;
 export type UpdateTicketStatusInput = z.infer<typeof updateTicketStatusSchema>;
 export type BulkCloseTicketsInput = z.infer<typeof bulkCloseTicketsSchema>;
+export type BulkCloseExcelItemInput = z.infer<typeof bulkCloseExcelItemSchema>;
+export type BulkCloseExcelInput = z.infer<typeof bulkCloseExcelSchema>;
 export type CreateActivityInput = z.infer<typeof createActivitySchema>;
 export type QueryTicketsInput = z.infer<typeof queryTicketsSchema>;
 export type ExportTicketsQueryInput = z.infer<typeof exportTicketsQuerySchema>;
